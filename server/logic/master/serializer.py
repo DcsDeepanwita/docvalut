@@ -31,12 +31,17 @@ class RepositorySerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "created_at", "updated_at", "tag_count", "manifest_count"]
 
+    # def get_tag_count(self, obj):
+    #     return obj.tags.count()
+
+    # def get_manifest_count(self, obj):
+    #     return obj.manifests.count()
+    
     def get_tag_count(self, obj):
-        return obj.tags.count()
+        return obj.tag_count
 
     def get_manifest_count(self, obj):
-        return obj.manifests.count()
-
+        return obj.manifest_count
 
 class UploadSessionSerializer(serializers.ModelSerializer):
     """

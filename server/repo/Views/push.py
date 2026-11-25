@@ -8,14 +8,18 @@ from django.db import transaction
 from django.conf import settings
 from urllib.parse import unquote
 from accounts.common import BaseCliView
-
+from asgiref.sync import sync_to_async
 
 class Check_Blob(BaseCliView):
     """
     Check if a blob exists or not
     """
-    def get(self,request,repository,digest):
-        blob = models.Blob.objects.filter(digest=digest).first()
+    async def get(self, request):
+        repository = request.GET.get("repository")
+        digest = request.GET.get("digest")
+
+        blob = await models.Blob.objects.filter(digest=digest).afirst()
+
         if not blob:
             return Response(status=status.HTTP_404_NOT_FOUND)
 
@@ -28,33 +32,44 @@ class Check_Blob(BaseCliView):
             }
         )
 
-class BlobUploadViewSet(BaseCliView):
 
-    def post(self, request, repository=None):
-        repository=unquote(repository)
-        # print("========== DOCKER UPLOAD REQUEST ==========")
-        repo=models.Repository.objects.filter(name=repository).first()
+class BlobUploadViewSet(BaseCliView):
+    async def post(self, request):
+        repository = unquote(request.data.get("repository"))
+
+        repo = await models.Repository.objects.filter(name=repository).afirst()
+
         if not repo:
-            return Response({"error": "Repository not found"},status=status.HTTP_404_NOT_FOUND)
-        session = models.UploadSession.objects.create(repo=repo,offset=0,status="pending")
+            return Response(
+                {"error": "Repository not found"},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        session = await models.UploadSession.objects.acreate(
+            repo=repo,
+            offset=0,
+            status="pending"
+        )
 
         return Response(
-        status=status.HTTP_202_ACCEPTED,
-        headers={
-            "Location": f"push/{repository}/blobs/uploads/{session.id}",
-            "Docker-Upload-UUID": str(session.id),
-            "Range": "0-0",
-            "Docker-Distribution-API-Version": "registry/2.0",
-        }
-    )
-
-    def patch(self, request, repository=None, upload_uuid=None):
+            status=status.HTTP_202_ACCEPTED,
+            headers={
+                "Location": f"push/{repository}/blobs/uploads/{session.id}",
+                "Docker-Upload-UUID": str(session.id),
+                "Range": "0-0",
+                "Docker-Distribution-API-Version": "registry/2.0",
+            }
+        )
+        
+    async def patch(self, request):
         print("\n========== PATCH UPLOAD ==========")
+        repository = request.data.get("repository")
+        upload_uuid = request.data.get("upload_uuid")
 
-        session = models.UploadSession.objects.filter(
+        session = await models.UploadSession.objects.filter(
             id=upload_uuid,
             repo__name=repository
-        ).first()
+        ).afirst()
 
         if not session:
             return Response(
@@ -69,23 +84,29 @@ class BlobUploadViewSet(BaseCliView):
             )
 
         temp_path = session.get_temp_path()
-        os.makedirs(os.path.dirname(temp_path), exist_ok=True)
-
-        received_bytes = 0
         raw_request = request._request
 
-        with open(temp_path, "ab") as temp_file:
-            while True:
-                chunk = raw_request.read(1024 * 1024)
+        def write_chunk():
+            os.makedirs(os.path.dirname(temp_path), exist_ok=True)
 
-                if not chunk:
-                    break
+            received_bytes = 0
 
-                temp_file.write(chunk)
-                received_bytes += len(chunk)
+            with open(temp_path, "ab") as temp_file:
+                while True:
+                    chunk = raw_request.read(1024 * 1024)
 
-        session.offset = os.path.getsize(temp_path)
-        session.save(update_fields=["offset", "updated_at"])
+                    if not chunk:
+                        break
+
+                    temp_file.write(chunk)
+                    received_bytes += len(chunk)
+
+            return received_bytes, os.path.getsize(temp_path)
+
+        received_bytes, total_size = await sync_to_async(write_chunk)()
+
+        session.offset = total_size
+        await session.asave(update_fields=["offset", "updated_at"])
 
         print("Received bytes:", received_bytes)
         print("Total file size:", session.offset)
@@ -101,16 +122,17 @@ class BlobUploadViewSet(BaseCliView):
             }
         )
 
-    def put(self,request, repository, upload_uuid):
-        repository=unquote(repository)
-        upload_uuid=unquote(upload_uuid)
+    async def put(self, request):
+        repository = unquote(request.data.get("repository", ""))
+        upload_uuid = unquote(request.data.get("upload_uuid", ""))
+
         print("\n========== FINALIZE BLOB UPLOAD ==========")
 
         # 1. Find upload session
-        session = models.UploadSession.objects.filter(
+        session = await models.UploadSession.objects.filter(
             id=upload_uuid,
             repo__name=repository
-        ).first()
+        ).afirst()
 
         if not session:
             return Response(
@@ -119,66 +141,70 @@ class BlobUploadViewSet(BaseCliView):
             )
 
         if session.status != "pending":
-            return Response({"error": "Upload session is not pending"},status=status.HTTP_400_BAD_REQUEST)
-        # 2. Get expected digest
-        expected_digest = unquote(request.query_params.get("digest",""))
-        if not expected_digest or not re.fullmatch(r"sha256:[a-f0-9]{64}", expected_digest):
-            return Response({"error": "Invalid SHA-256 digest"},status=status.HTTP_400_BAD_REQUEST)
-        # 3. Handle temporary file
-        if not os.path.exists(session.get_temp_path()):
-            if session.offset == 0:
-                # Allow a valid empty blob
-                os.makedirs(os.path.dirname(session.get_temp_path()), exist_ok=True)
-                open(session.get_temp_path(), "ab").close()
-            else:
-                return Response(
-                    {"error": "Temporary upload file not found"},
-                    status=status.HTTP_500_INTERNAL_SERVER_ERROR
-                )
-
-        # 4. Calculate SHA-256
-        sha256 = hashlib.sha256()
-        file_size = 0
-
-        with open(session.get_temp_path(), "rb") as temp_file:
-            while chunk := temp_file.read(1024 * 1024):
-                sha256.update(chunk)
-                file_size += len(chunk)
-
-        calculated_digest = f"sha256:{sha256.hexdigest()}"
-
-        print("Expected digest:", expected_digest)
-        print("Calculated digest:", calculated_digest)
-        print("File size:", file_size)
-
-        # 5. Verify digest
-        if calculated_digest != expected_digest:
             return Response(
-                {
-                    "error": "Digest mismatch",
-                    "expected": expected_digest,
-                    "calculated": calculated_digest,
-                },
+                {"error": "Upload session is not pending"},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # 6. Move to permanent blob storage
-        digest_hex = sha256.hexdigest()
+        # 2. Get expected digest
+        expected_digest = unquote(request.query_params.get("digest", ""))
 
-        blob_dir = os.path.join(
-            settings.MEDIA_ROOT,
-            "registry",
-            "blobs",
-            "sha256",
-            digest_hex[:2],
-        )
+        if not expected_digest or not re.fullmatch(r"sha256:[a-f0-9]{64}", expected_digest):
+            return Response(
+                {"error": "Invalid SHA-256 digest"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
-        os.makedirs(blob_dir, exist_ok=True)
+        def finalize_upload():
+            # 3. Handle temporary file
+            temp_path = session.get_temp_path()
 
-        storage_path = os.path.join(blob_dir, digest_hex)
+            if not os.path.exists(temp_path):
+                if session.offset == 0:
+                    os.makedirs(os.path.dirname(temp_path), exist_ok=True)
+                    open(temp_path, "ab").close()
+                else:
+                    return {"error": "Temporary upload file not found"}
 
-        # 7. Register blob and complete session
-        try:
+            # 4. Calculate SHA-256
+            sha256 = hashlib.sha256()
+            file_size = 0
+
+            with open(temp_path, "rb") as temp_file:
+                while chunk := temp_file.read(1024 * 1024):
+                    sha256.update(chunk)
+                    file_size += len(chunk)
+
+            calculated_digest = f"sha256:{sha256.hexdigest()}"
+
+            print("Expected digest:", expected_digest)
+            print("Calculated digest:", calculated_digest)
+            print("File size:", file_size)
+
+            # 5. Verify digest
+            if calculated_digest != expected_digest:
+                return {
+                    "digest_mismatch": True,
+                    "expected": expected_digest,
+                    "calculated": calculated_digest
+                }
+
+            # 6. Move to permanent blob storage
+            digest_hex = sha256.hexdigest()
+
+            blob_dir = os.path.join(
+                settings.MEDIA_ROOT,
+                "registry",
+                "blobs",
+                "sha256",
+                digest_hex[:2],
+            )
+
+            os.makedirs(blob_dir, exist_ok=True)
+
+            storage_path = os.path.join(blob_dir, digest_hex)
+
+            # 7. Register blob and complete session
             with transaction.atomic():
 
                 existing_blob = models.Blob.objects.filter(
@@ -187,13 +213,11 @@ class BlobUploadViewSet(BaseCliView):
 
                 if existing_blob:
                     # Blob already exists: deduplication
-                    os.remove(session.get_temp_path())
+                    os.remove(temp_path)
                     storage_path = existing_blob.storage_path
 
                 else:
-                    # Atomic rename when source and destination
-                    # are on the same filesystem.
-                    os.replace(session.get_temp_path(), storage_path)
+                    os.replace(temp_path, storage_path)
 
                     models.Blob.objects.create(
                         digest=expected_digest,
@@ -204,10 +228,27 @@ class BlobUploadViewSet(BaseCliView):
                 session.status = "completed"
                 session.save(update_fields=["status", "updated_at"])
 
-        except Exception:
-            raise
+            print("Blob stored:", storage_path)
 
-        print("Blob stored:", storage_path)
+            return {"success": True}
+
+        result = await sync_to_async(finalize_upload)()
+
+        if "error" in result:
+            return Response(
+                {"error": result["error"]},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+        if result.get("digest_mismatch"):
+            return Response(
+                {
+                    "error": "Digest mismatch",
+                    "expected": result["expected"],
+                    "calculated": result["calculated"],
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
         # 8. Return success
         return Response(
@@ -221,13 +262,19 @@ class BlobUploadViewSet(BaseCliView):
 
 
 
-class ManifestUploadViewSet(BaseCliView):
 
-    def put(self, request, repository=None, reference=None):
+class ManifestUploadViewSet(BaseCliView):
+    async def put(self, request):
+        # Get repository and reference from headers
+        repository = request.headers.get("X-Repository")
+        reference = request.headers.get("X-Reference")
+
         # Find repository
-        print("the repo is ",repository)
-        print(models.Repository.objects.all().values("name"))
-        repo = models.Repository.objects.filter(name=repository).first()
+        print("the repo is ", repository)
+
+        repo = await models.Repository.objects.filter(
+            name=repository
+        ).afirst()
 
         if not repo:
             return Response(
@@ -251,27 +298,30 @@ class ManifestUploadViewSet(BaseCliView):
             "application/vnd.oci.image.manifest.v1+json"
         )
 
-        with transaction.atomic():
-            manifest, _ = models.Manifest.objects.get_or_create(
-                digest=digest,
-                defaults={
-                    "media_type": media_type,
-                    "content": content,
-                }
-            )
-
-            models.RepositoryManifest.objects.get_or_create(
-                repository=repo,
-                manifest=manifest,
-            )
-
-            # Update existing tag or create a new one
-            if not reference.startswith("sha256:"):
-                models.Tag.objects.update_or_create(
-                    repository=repo,
-                    name=reference,
-                    defaults={"manifest": manifest},
+        def save_manifest():
+            with transaction.atomic():
+                manifest, _ = models.Manifest.objects.get_or_create(
+                    digest=digest,
+                    defaults={
+                        "media_type": media_type,
+                        "content": content,
+                    }
                 )
+
+                models.RepositoryManifest.objects.get_or_create(
+                    repository=repo,
+                    manifest=manifest,
+                )
+
+                # Update existing tag or create a new one
+                if not reference.startswith("sha256:"):
+                    models.Tag.objects.update_or_create(
+                        repository=repo,
+                        name=reference,
+                        defaults={"manifest": manifest},
+                    )
+
+        await sync_to_async(save_manifest)()
 
         return Response(
             status=status.HTTP_201_CREATED,
@@ -280,3 +330,10 @@ class ManifestUploadViewSet(BaseCliView):
                 "Location": f"push/{repository}/manifests/{reference}",
             }
         )
+
+
+    
+
+
+
+    

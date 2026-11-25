@@ -24,6 +24,7 @@ INSTALLED_APPS = [
     'logic.apps.LogicConfig',
     'rest_framework',
     'rest_framework.authtoken',
+    'adrf'
 ]
 
 MIDDLEWARE = [
